@@ -41,7 +41,7 @@ jobs:
         run: docker exec ${{ job.services.redis.id }} redis-cli INFO server | grep redis_version
 
       - name: Test
-        run: make test GOTEST_FLAGS="-v -count=1" REDIS_ADDR=localhost:6379
+        run: make test GOTEST_FLAGS="-v -count=1" REDIS_ADDR=localhost:6379 REDIS_CONTAINER=${{ job.services.redis.id }}
 
   validate-generated-files:
     runs-on: ubuntu-latest

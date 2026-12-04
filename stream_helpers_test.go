@@ -17,6 +17,7 @@ package redis
 import (
 	"context"
 	"fmt"
+	"strings"
 	"testing"
 	"time"
 
@@ -64,7 +65,8 @@ func readStream(src sdk.Source, n int, timeout time.Duration) ([]string, error) 
 		if err != nil {
 			return got, err
 		}
-		got = append(got, string(rec.Position))
+		id, _, _ := strings.Cut(string(rec.Position), "@") // entry ID, without the replication ID
+		got = append(got, id)
 	}
 	return got, nil
 }

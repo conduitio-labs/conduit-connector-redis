@@ -33,11 +33,21 @@ import (
 const (
 	keyTypeNone   = "none"
 	keyTypeStream = "stream"
+	// roleReplica is the role INFO replication reports for a replica.
+	roleReplica = "slave"
 	// startID is the ID XREAD reads after when there is no position: every
 	// entry ID is greater than it.
 	startID = "0-0"
 	// paramAllowGap is the source parameter that turns a gap into a warning.
 	paramAllowGap = "stream.allowGap"
+	// paramAllowReset is the source parameter that reads a missing or
+	// replaced stream from its first entry instead of stopping.
+	paramAllowReset = "stream.allowReset"
+	// paramAllowFailover is the source parameter that continues after a
+	// failover to a promoted replica, or when continuity across a replication
+	// ID change cannot be verified.
+	paramAllowFailover = "stream.allowFailover"
+	fixStreamReset     = "check what happened to the stream; set stream.allowReset: true to read it from its first entry"
 )
 
 // StreamOptions are the stream source settings that decide what happens when
@@ -48,6 +58,18 @@ type StreamOptions struct {
 	// be ruled out (REDIS_STREAM_GAP_UNVERIFIABLE). Off by default: the
 	// source stops with the error.
 	AllowGap bool
+	// AllowReset reads the stream from its first entry, with a warning, when
+	// the stream behind the position is gone (REDIS_STREAM_MISSING) or was
+	// replaced (REDIS_STREAM_RESET). Off by default: the source stops with
+	// the error.
+	AllowReset bool
+	// AllowFailover continues, with a warning, when the server is a replica
+	// promoted since the position was recorded (REDIS_STREAM_FAILOVER), or
+	// when its replication ID changed and links to nothing the position
+	// knows (a restart from an older snapshot, more than one failover), or it
+	// does not report one (REDIS_STREAM_FAILOVER_UNVERIFIABLE). Entries the
+	// previous server had not replicated are lost. Off by default.
+	AllowFailover bool
 }
 
 type StreamIterator struct {
@@ -61,6 +83,10 @@ type StreamIterator struct {
 	caches          chan []opencdc.Record
 	buffer          chan opencdc.Record
 	opts            StreamOptions
+
+	// replID is the master_replid the entries up to lastID were read under;
+	// "" for a position from before v0.4.0, or before the first poll.
+	replID string
 
 	// added is the stream's entries-added counter as of the entry at lastID:
 	// how many entries were ever added up to and including it. It is known
@@ -97,7 +123,7 @@ func NewStreamIterator(ctx context.Context,
 	tmbWithCtx, _ := tomb.WithContext(ctx)
 	ticker := time.NewTicker(pollingInterval)
 
-	lastID := string(position)
+	lastID, replID := splitPosition(string(position))
 	if lastID == "" {
 		// if position is empty, start from 0 record
 		lastID = startID
@@ -117,6 +143,7 @@ func NewStreamIterator(ctx context.Context,
 		tomb:            tmbWithCtx,
 		recordsPerCall:  1000, // move this to config?
 		lastID:          lastID,
+		replID:          replID,
 		pollingInterval: pollingInterval,
 		ticker:          ticker,
 		opts:            opts,
@@ -198,7 +225,7 @@ func (i *StreamIterator) startIterator(ctx context.Context) func() error {
 				// block till flush reads current array of records
 				select {
 				case i.caches <- records:
-					i.lastID = string(records[len(records)-1].Position)
+					i.lastID, _ = splitPosition(string(records[len(records)-1].Position))
 
 				case <-i.tomb.Dying():
 					return i.tomb.Err()
@@ -209,54 +236,220 @@ func (i *StreamIterator) startIterator(ctx context.Context) func() error {
 }
 
 // poll reads the next entries after lastID together with the stream's
-// metadata, in one MULTI/EXEC so both describe the same state, and checks
-// that nothing between lastID and the entries read was removed.
+// metadata, checks that the server and the stream are the ones the position
+// was read from, and returns the entries.
 func (i *StreamIterator) poll(ctx context.Context) ([]opencdc.Record, error) {
+	info, records, err := i.fetch()
+	if err != nil {
+		return nil, err
+	}
+	restart, err := i.verify(ctx, info)
+	if err != nil {
+		return nil, err
+	}
+	if restart {
+		// stream.allowReset: the entries read in this poll came after a
+		// position that means nothing in this stream; they are dropped and
+		// the next poll reads from the start.
+		return nil, nil
+	}
+	i.track(info, records)
+	if i.replID != "" {
+		// The position names the replication history the entry was read
+		// under, so a restart can tell a failover from a restart.
+		for n := range records {
+			records[n].Position = opencdc.Position(string(records[n].Position) + positionSep + i.replID)
+		}
+	}
+	return records, nil
+}
+
+// fetch reads the next entries after lastID together with the stream's
+// metadata, in one MULTI/EXEC so both describe the same state.
+func (i *StreamIterator) fetch() (streamInfo, []opencdc.Record, error) {
 	if err := i.client.Send("MULTI"); err != nil {
-		return nil, fmt.Errorf("error reading data from stream: %w", err)
+		return streamInfo{}, nil, fmt.Errorf("error reading data from stream: %w", err)
 	}
 	if err := i.client.Send("XINFO", "STREAM", i.key); err != nil {
-		return nil, fmt.Errorf("error reading data from stream: %w", err)
+		return streamInfo{}, nil, fmt.Errorf("error reading data from stream: %w", err)
 	}
 	if err := i.client.Send("XREAD", "COUNT", i.recordsPerCall, "STREAMS", i.key, i.lastID); err != nil {
-		return nil, fmt.Errorf("error reading data from stream: %w", err)
+		return streamInfo{}, nil, fmt.Errorf("error reading data from stream: %w", err)
+	}
+	// Is the entry at the position still there? (Empty for 0-0.)
+	if err := i.client.Send("XRANGE", i.key, i.lastID, i.lastID, "COUNT", 1); err != nil {
+		return streamInfo{}, nil, fmt.Errorf("error reading data from stream: %w", err)
+	}
+	// Which replication history is this server in? (See checkFailover.)
+	if err := i.client.Send("INFO", "replication"); err != nil {
+		return streamInfo{}, nil, fmt.Errorf("error reading data from stream: %w", err)
 	}
 	replies, err := redis.Values(i.client.Do("EXEC"))
 	if err != nil {
-		return nil, fmt.Errorf("error reading data from stream: %w", err)
+		return streamInfo{}, nil, fmt.Errorf("error reading data from stream: %w", err)
 	}
-	if len(replies) != 2 {
-		return nil, fmt.Errorf("error reading data from stream: EXEC returned %d replies, want 2", len(replies))
+	if len(replies) != 4 {
+		return streamInfo{}, nil, fmt.Errorf("error reading data from stream: EXEC returned %d replies, want 4", len(replies))
 	}
 	info, err := parseStreamInfo(replies[0])
 	if err != nil {
-		return nil, fmt.Errorf("error reading data from stream: %w", err)
+		return streamInfo{}, nil, fmt.Errorf("error reading data from stream: %w", err)
+	}
+	if err := parseReplication(replies[3], &info); err != nil {
+		return streamInfo{}, nil, fmt.Errorf("error reading data from stream: %w", err)
+	}
+	if info.exists {
+		posEntry, err := redis.Values(replies[2], nil)
+		if err != nil {
+			return streamInfo{}, nil, fmt.Errorf("error reading data from stream: XRANGE: %w", err)
+		}
+		info.hasPositionEntry = len(posEntry) > 0
 	}
 	var records []opencdc.Record
 	if replies[1] != nil {
 		resp, err := redis.Values(replies[1], nil)
 		if err != nil {
-			return nil, fmt.Errorf("error reading data from stream: %w", err)
+			return streamInfo{}, nil, fmt.Errorf("error reading data from stream: %w", err)
 		}
 		records, err = toRecords(resp)
 		if err != nil {
-			return nil, fmt.Errorf("error converting stream data to records: %w", err)
+			return streamInfo{}, nil, fmt.Errorf("error converting stream data to records: %w", err)
 		}
 	}
+	return info, records, nil
+}
 
-	if err := i.checkContinuity(info); err != nil {
-		if !i.opts.AllowGap {
-			return nil, err
+// verify runs the failover and continuity checks. Each refusal is waived only
+// by the opt-in that names its code. It reports restart when stream.allowReset
+// told the iterator to read the stream from its first entry.
+func (i *StreamIterator) verify(ctx context.Context, info streamInfo) (restart bool, err error) {
+	if err := i.checkFailover(info); err != nil {
+		code := codes.Of(err)
+		if (code != codes.StreamFailover && code != codes.StreamFailoverUnverifiable) || !i.opts.AllowFailover {
+			return false, err
 		}
 		sdk.Logger(ctx).Warn().
-			Str("code", codes.Of(err)).
+			Str("code", code).
+			Str("key", i.key).
+			Str("position", i.lastID).
+			Msg("stream.allowFailover is set, continuing; entries the old primary had not replicated are lost: " + err.Error())
+		i.replID, i.addedKnown = info.replID, false
+	}
+	err = i.checkContinuity(info)
+	if err == nil {
+		return false, nil
+	}
+	switch code := codes.Of(err); {
+	case (code == codes.StreamMissing || code == codes.StreamReset) && i.opts.AllowReset:
+		sdk.Logger(ctx).Warn().
+			Str("code", code).
+			Str("key", i.key).
+			Str("position", i.lastID).
+			Msg("stream.allowReset is set, reading the stream from its first entry; unread entries of the old stream are lost: " + err.Error())
+		i.lastID, i.addedKnown = startID, false
+		if info.replID != "" {
+			i.replID = info.replID
+		}
+		return true, nil
+	case (code == codes.StreamGap || code == codes.StreamGapUnverifiable) && i.opts.AllowGap:
+		sdk.Logger(ctx).Warn().
+			Str("code", code).
 			Str("key", i.key).
 			Str("position", i.lastID).
 			Msg("stream.allowGap is set, continuing past entries that may never be delivered: " + err.Error())
 		i.addedKnown = false
+		return false, nil
+	default:
+		return false, err
 	}
-	i.track(info, records)
-	return records, nil
+}
+
+// positionSep separates the entry ID from the replication ID in a record
+// position: "<ms>-<seq>@<master_replid>". A position without it (written
+// before v0.4.0) is still accepted; it cannot be checked for a failover.
+const positionSep = "@"
+
+// splitPosition splits a record position into the stream entry ID and the
+// replication ID ("" for a position without one).
+func splitPosition(p string) (id, replID string) {
+	id, replID, _ = strings.Cut(p, positionSep)
+	return id, replID
+}
+
+// checkFailover returns an error when the replication history behind the
+// server changed in a way that means a failover since the position was
+// recorded.
+//
+// A promoted replica starts a new replication history (master_replid) and
+// keeps the old one as master_replid2. An old primary that is demoted and
+// resynchronizes from the new primary takes the new master_replid and keeps
+// no link to the old one, but reports role:slave. Either way, entries written
+// to the old primary that had not reached the replica are gone, and the
+// stream data cannot show it (the replica's stream is a consistent prefix of
+// the primary's). The replication ID can.
+//
+// A restart of a standalone server also changes master_replid and leaves
+// master_replid2 empty and the role "master". That looks like nothing, and it
+// is what a crash restart from an older RDB looks like, which loses entries
+// the stream cannot show. So does a second failover, which breaks the
+// master_replid2 link. Any replication ID change the position cannot be linked
+// to is REDIS_STREAM_FAILOVER_UNVERIFIABLE; only stream.allowFailover waives
+// it.
+func (i *StreamIterator) checkFailover(info streamInfo) error {
+	// Invariant 3: entries written to the old primary and not yet replicated
+	// are never delivered; continuing past the failover would skip them.
+	// guard: stream-failover tests=TestStreamFailover_
+	if info.replID == "" {
+		if i.lastID == startID {
+			return nil // nothing read yet: nothing to lose
+		}
+		return &codes.Error{
+			Code:  codes.StreamFailoverUnverifiable,
+			Param: paramAllowFailover,
+			Msg: fmt.Sprintf("stream %q: the server does not report a replication ID (INFO replication master_replid), "+
+				"so the source cannot tell whether it failed over to a replica that was behind", i.key),
+			Fix: "use a server that reports master_replid, or set stream.allowFailover: true to accept undetected failovers",
+		}
+	}
+	switch {
+	case i.replID == "":
+		// A position from before v0.4.0, or the first poll: adopt the
+		// server's history. This one resume cannot be checked.
+		i.replID = info.replID
+	case info.replID == i.replID:
+	case (info.replID2 == i.replID && info.replID2 != zeroReplID) || info.role == roleReplica:
+		return &codes.Error{
+			Code:  codes.StreamFailover,
+			Param: paramAllowFailover,
+			Msg: fmt.Sprintf("stream %q: the server was promoted from a replica since position %s was recorded "+
+				"(replication ID %s continues %s). Entries written to the old primary that had not reached "+
+				"the replica are gone, and the stream cannot show which", i.key, i.lastID, info.replID, i.replID),
+			Fix: "compare the stream with the old primary's and replay what is missing; " +
+				"set stream.allowFailover: true to continue on the promoted server",
+		}
+	default:
+		// Invariant 3: a new replication ID that continues nothing the
+		// position knows. The server restarted from an RDB (possibly an older
+		// one than the position), or failed over more than once since the
+		// position was recorded (the link through master_replid2 only reaches
+		// back one promotion). In both, entries written after the position's
+		// replication history had its last sync may be gone, and neither the
+		// stream nor the counters can show it. A source that cannot prove
+		// continuity stops.
+		// guard: stream-failover-unlinked tests=TestStreamFailover_(UnlinkedReplicationID|CrashRestartOlderRDB|DoubleFailover)
+		return &codes.Error{
+			Code:  codes.StreamFailoverUnverifiable,
+			Param: paramAllowFailover,
+			Msg: fmt.Sprintf("stream %q: the server's replication ID is %s, not the %s that position %s was read under, "+
+				"and nothing links them (master_replid2 is %s, role %s). The server restarted from a snapshot or "+
+				"failed over more than once since then; entries written after the last time the old history "+
+				"reached this server may be gone, and the stream cannot show which",
+				i.key, info.replID, i.replID, i.lastID, info.replID2, info.role),
+			Fix: "compare the stream with the previous server's data and replay what is missing; " +
+				"set stream.allowFailover: true to continue on this server and accept entries that may be lost",
+		}
+	}
+	return nil
 }
 
 // checkContinuity returns an error when entries after lastID were removed
@@ -272,14 +465,17 @@ func (i *StreamIterator) poll(ctx context.Context) ([]opencdc.Record, error) {
 //     the count as of lastID) must all still be there, which needs that
 //     count; without it the gap cannot be ruled out.
 func (i *StreamIterator) checkContinuity(info streamInfo) error {
-	if i.lastID == startID || !info.exists {
+	if i.lastID == startID {
 		// Nothing read yet: the source starts at the oldest entry that
-		// exists. A missing key is handled like an empty stream.
+		// exists, and waits while the key does not exist.
 		return nil
 	}
 	pos, err := parseStreamID(i.lastID)
 	if err != nil {
 		return fmt.Errorf("error parsing position: %w", err)
+	}
+	if err := i.checkSameStream(pos, info); err != nil {
+		return err
 	}
 	if !info.counters {
 		// guard: stream-gap-needs-counters tests=TestCheckContinuity_NoCounters
@@ -320,7 +516,8 @@ func (i *StreamIterator) checkContinuity(info streamInfo) error {
 			Code:  codes.StreamGapUnverifiable,
 			Param: paramAllowGap,
 			Msg: fmt.Sprintf("stream %q: the entry at position %s was trimmed and the source cannot tell whether "+
-				"entries it had not read were trimmed with it (it has not read to the end of the stream since it started)", i.key, pos),
+				"entries it had not read were trimmed with it, or whether the stream was deleted and recreated and trimmed since "+
+				"(it has not read to the end of the stream since it started)", i.key, pos),
 			Fix: "check the producer's MAXLEN/MINID against how far the source is behind; " +
 				"set stream.allowGap: true to continue from the oldest entry still in the stream",
 		}
@@ -333,6 +530,80 @@ func (i *StreamIterator) checkContinuity(info streamInfo) error {
 			Msg: fmt.Sprintf("stream %q: %d entries were added after position %s and only %d are still in the stream: "+
 				"%d were trimmed (MAXLEN/MINID) before the source read them", i.key, unread, pos, info.length, unread-info.length),
 			Fix: "raise the stream's MAXLEN/MINID or speed up the pipeline; set stream.allowGap: true to skip the trimmed entries and continue",
+		}
+	}
+	return nil
+}
+
+// checkSameStream returns an error when the stream behind the position is
+// gone or is not the stream the position was read from.
+func (i *StreamIterator) checkSameStream(pos streamID, info streamInfo) error {
+	// Invariant 3: the source has read up to pos from this key; if the key
+	// is gone, so are the entries it had not read.
+	// guard: stream-missing tests=TestStreamReset_(DeletedWhileRunning|Evicted|RestartWithoutPersistence)
+	if !info.exists {
+		return &codes.Error{
+			Code:  codes.StreamMissing,
+			Param: paramAllowReset,
+			Msg: fmt.Sprintf("stream %q does not exist, but the source has read it up to %s: it was deleted, evicted "+
+				"(maxmemory-policy allkeys-*), or lost in a restart without persistence or a failover, "+
+				"and entries the source had not read are gone", i.key, pos),
+			Fix: "find out what removed the stream and replay what was lost; set stream.allowReset: true " +
+				"to wait for the stream and read it from its first entry",
+		}
+	}
+	// Stream IDs only grow. A stream whose greatest ID ever is before the
+	// position is an older or a new stream; entries added to it with IDs up
+	// to the position would be skipped.
+	// guard: stream-rewound tests=TestStreamReset_Rewound
+	if info.lastGeneratedID.less(pos) {
+		return &codes.Error{
+			Code:  codes.StreamReset,
+			Param: paramAllowReset,
+			Msg: fmt.Sprintf("stream %q: its last generated ID %s is before the position %s: the stream was recreated, "+
+				"restored from an older snapshot, or the server failed over to a replica that is behind", i.key, info.lastGeneratedID, pos),
+			Fix: fixStreamReset,
+		}
+	}
+	// guard: stream-counter-reset tests=TestCheckSameStream
+	if info.counters && i.addedKnown && info.entriesAdded < i.added {
+		return &codes.Error{
+			Code:  codes.StreamReset,
+			Param: paramAllowReset,
+			Msg: fmt.Sprintf("stream %q: entries-added went down from %d to %d since the source read %s: "+
+				"the stream was recreated or restored", i.key, i.added, info.entriesAdded, pos),
+			Fix: fixStreamReset,
+		}
+	}
+	// The position is before every entry in the stream, so every entry in it
+	// was added after the position: there cannot be more of them than the
+	// stream gained since the source read the position. A stream recreated
+	// with IDs above the position fails this (the IDs alone cannot tell it
+	// from the original: `DEL`, then new entries with larger IDs).
+	// guard: stream-recreated-above tests=TestStreamReset_RecreatedAbovePosition
+	if info.counters && info.hasFirst && pos.less(info.firstID) {
+		neverRemoved := info.entriesAdded == info.length && info.maxDeletedID == (streamID{})
+		if neverRemoved || (i.addedKnown && info.length > info.entriesAdded-i.added) {
+			return &codes.Error{
+				Code:  codes.StreamReset,
+				Param: paramAllowReset,
+				Msg: fmt.Sprintf("stream %q: its oldest entry is %s, after the position %s, and it holds %d entries "+
+					"(entries-added %d): the stream the source read %s from was deleted and recreated, so entries "+
+					"the source had not read are gone", i.key, info.firstID, pos, info.length, info.entriesAdded, pos),
+				Fix: fixStreamReset,
+			}
+		}
+	}
+	// Older entries are there but the position's own entry is not, and it
+	// was not deleted with XDEL: the stream was replaced.
+	// guard: stream-position-entry-replaced tests=TestStreamReset_RecreatedWhileRunning
+	if info.counters && info.hasFirst && !pos.less(info.firstID) && !info.hasPositionEntry && info.maxDeletedID.less(pos) {
+		return &codes.Error{
+			Code:  codes.StreamReset,
+			Param: paramAllowReset,
+			Msg: fmt.Sprintf("stream %q: the entry at the position %s is gone although older entries are still there "+
+				"and it was not deleted with XDEL: the stream was recreated or restored", i.key, pos),
+			Fix: fixStreamReset,
 		}
 	}
 	return nil

@@ -54,6 +54,27 @@ func RedisAddr(t testing.TB) (host, port string) {
 	return host, port
 }
 
+// RedisContainerEnv names the environment variable with the Docker
+// container ID or name of the Redis server at REDIS_ADDR. Tests that restart
+// the server need it; CI sets it to the service container's ID and
+// `make test` to the docker compose container.
+const RedisContainerEnv = "REDIS_CONTAINER"
+
+// RedisContainer returns the Docker container of the real Redis server, for
+// tests that restart it. Like RedisAddr, it fails when the variable is not
+// set, unless REDIS_SKIP_REAL=1.
+func RedisContainer(t testing.TB) string {
+	t.Helper()
+	c := os.Getenv(RedisContainerEnv)
+	if c == "" {
+		if os.Getenv("REDIS_SKIP_REAL") == "1" {
+			t.Skip("REDIS_SKIP_REAL=1: skipping test that restarts the real Redis server")
+		}
+		t.Fatalf("%s is not set: this test restarts the Redis server at %s and needs its Docker container", RedisContainerEnv, RedisAddrEnv)
+	}
+	return c
+}
+
 // RedisConn dials the real Redis server and closes the connection when the
 // test ends.
 func RedisConn(t testing.TB) redis.Conn {

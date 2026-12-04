@@ -74,6 +74,42 @@ type streamInfo struct {
 	// maxDeletedID is the greatest ID removed by XDEL. Trimming (XTRIM,
 	// XADD MAXLEN/MINID) does not update it (verified on redis 7.4.12).
 	maxDeletedID streamID
+	// hasPositionEntry is true when the entry at the iterator's position is
+	// in the stream (XRANGE <pos> <pos> in the same transaction).
+	hasPositionEntry bool
+	// replID is the server's master_replid (INFO replication), read in the
+	// same transaction; "" when the server does not report one. replID2 is
+	// master_replid2: the replication ID this server's history continues
+	// after it was promoted from a replica, or all zeros.
+	replID, replID2 string
+	// role is "master" or "slave" (INFO replication role).
+	role string
+}
+
+const zeroReplID = "0000000000000000000000000000000000000000"
+
+// parseReplication reads master_replid and master_replid2 from the reply of
+// INFO replication.
+func parseReplication(reply interface{}, info *streamInfo) error {
+	if e, ok := reply.(redis.Error); ok {
+		return fmt.Errorf("INFO replication: %w", e)
+	}
+	text, err := redis.String(reply, nil)
+	if err != nil {
+		return fmt.Errorf("INFO replication: %w", err)
+	}
+	for _, line := range strings.Split(text, "\n") {
+		line = strings.TrimSpace(line)
+		switch {
+		case strings.HasPrefix(line, "role:"):
+			info.role = strings.TrimPrefix(line, "role:")
+		case strings.HasPrefix(line, "master_replid:"):
+			info.replID = strings.TrimPrefix(line, "master_replid:")
+		case strings.HasPrefix(line, "master_replid2:"):
+			info.replID2 = strings.TrimPrefix(line, "master_replid2:")
+		}
+	}
+	return nil
 }
 
 // parseStreamInfo parses the reply of XINFO STREAM <key> (RESP2: a flat list

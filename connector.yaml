@@ -70,6 +70,19 @@ specification:
         type: string
         default: ""
         validations: []
+      - name: stream.allowFailover
+        description: |-
+          StreamAllowFailover makes the source continue, with a warning, when it
+          cannot prove the server holds everything the position was read from: the
+          server was promoted from a replica (REDIS_STREAM_FAILOVER), its replication
+          ID changed and links to nothing the source recorded, as after a restart from
+          an older snapshot or more than one failover
+          (REDIS_STREAM_FAILOVER_UNVERIFIABLE), or it does not report one, instead of
+          stopping. Entries written to the previous server that had not reached this
+          one are lost. Off by default. Mode stream only.
+        type: bool
+        default: "false"
+        validations: []
       - name: stream.allowGap
         description: |-
           StreamAllowGap continues past entries that were removed from the
@@ -77,6 +90,18 @@ specification:
           the source read them, with a warning, instead of stopping with
           REDIS_STREAM_GAP or REDIS_STREAM_GAP_UNVERIFIABLE. Those entries are
           never delivered. Mode stream only.
+        type: bool
+        default: "false"
+        validations: []
+      - name: stream.allowReset
+        description: |-
+          StreamAllowReset reads the stream from its first entry, with a
+          warning, when the stream behind the position is gone (deleted,
+          evicted, lost in a restart without persistence or a failover:
+          REDIS_STREAM_MISSING) or was replaced (recreated, restored, failed
+          over to a replica that is behind: REDIS_STREAM_RESET), instead of
+          stopping. Entries of the old stream the source had not read are lost.
+          Mode stream only.
         type: bool
         default: "false"
         validations: []

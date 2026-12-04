@@ -17,11 +17,12 @@ tests:
 
 ```sh
 make up     # redis:7 on localhost:6379 (test/docker-compose.yml)
-make test   # REDIS_ADDR defaults to localhost:6379
+make test   # REDIS_ADDR defaults to localhost:6379, REDIS_CONTAINER to the compose container
 make down
 ```
 
-Tests that need Redis fail when `REDIS_ADDR` is not set. Set
+Tests that need Redis fail when `REDIS_ADDR` is not set; the tests that
+restart the server also need `REDIS_CONTAINER` (its Docker container). Set
 `REDIS_SKIP_REAL=1` to skip them explicitly. Unit tests that only need a
 protocol-level stand-in still use `miniredis`.
 
@@ -126,6 +127,62 @@ entries removed before it started.
 `REDIS_POSITION_INVALID`: the saved position is not a stream entry ID (for
 example a position written in pubsub mode).
 
+#### Stream deleted, evicted, recreated or rewound
+
+The source also stops when the stream behind its position is gone or is not
+the stream the position was read from. Entries it had not read are gone, and
+reading after the old position in a new stream would skip that stream's
+entries up to the position:
+
+* `REDIS_STREAM_MISSING`: the key does not exist although the source has read
+  from it: deleted (`DEL`), evicted (`maxmemory-policy allkeys-*`), or lost in a
+  restart without persistence or a failover.
+* `REDIS_STREAM_RESET`: the stream was replaced: its last generated ID is
+  before the position, its `entries-added` counter went down, or the entry at
+  the position is gone while older entries are still there and it was not
+  deleted with `XDEL`, or the stream's oldest entry is after the position but
+  the stream holds more entries than it gained since the source read the
+  position (or nothing was ever removed from it): it was deleted and recreated
+  with IDs above the position. This is what a recreated stream, a restore from
+  an older snapshot, or a failover to a replica that had not received the last
+  entries look like. `stream.allowGap` does not waive it.
+
+To continue anyway, set `stream.allowReset: true`: the source logs the code as
+a warning, waits for the stream if it is missing, and reads the new stream from
+its first entry. Run Redis with persistence (AOF) and replicas that are in
+sync (`min-replicas-to-write`) to make these cases rare; the source cannot
+recover entries Redis itself lost.
+
+#### Failover
+
+A replica that is promoted keeps only what the old primary replicated to it, and
+its stream is a consistent prefix of the primary's, so the stream alone cannot
+show what is missing. The source therefore reads the server's replication ID
+(`INFO replication`, `master_replid`) in the same transaction as each read, and
+every record position carries it: `<ms>-<seq>@<master_replid>`. It stops with:
+
+* `REDIS_STREAM_FAILOVER`: the replication ID changed and the new one continues
+  the old one (`master_replid2`), or the server is now a replica
+  (`role:slave`) under a different replication ID.
+* `REDIS_STREAM_FAILOVER_UNVERIFIABLE`: the replication ID changed and links to
+  nothing the position records, or the server does not report one. This is what
+  a standalone server looks like after a crash restart from an RDB older than
+  the position (new `master_replid`, empty `master_replid2`, role master), and
+  what a second failover looks like (the `master_replid2` link reaches back only
+  one promotion). In both, entries written after the last snapshot or sync are
+  gone and neither the stream nor its counters show it, so the source stops.
+  **Every restart of a standalone server that changes `master_replid` stops the
+  source until `stream.allowFailover` is set.** A restart of a server that has
+  a replica attached keeps the link and is reported as
+  `REDIS_STREAM_FAILOVER`.
+
+Set `stream.allowFailover: true` to continue on the new server, with a
+warning; entries the previous server had not replicated are lost. Positions
+written before v0.4.0 (plain entry IDs) still resume; the one poll after such
+a resume cannot be checked, and the position after it is. v0.3.x cannot read
+the new positions: a downgrade stops with Redis's `Invalid stream ID` error on the first read
+(it fails closed), so reset the pipeline's position to downgrade.
+
 #### Position Handling
 
 The connector goes through two modes.
@@ -158,6 +215,8 @@ The config passed to `Configure` can contain the following fields.
 | `mode`           | the mode of running the connector. default is pubsub                                  | no       | "pubsub", "stream" |
 | `pollingPeriod`  | polling period for the CDC mode, formatted as a time.Duration string. default is "1s" | no       | "2s", "500ms"      |
 | `stream.allowGap` | continue, with a warning, past stream entries removed before they were read (see above). default is false | no | "true" |
+| `stream.allowFailover` | continue, with a warning, after a failover to a promoted replica, when the replication ID changed and cannot be linked to the position, or when the server reports no replication ID (see Failover). default is false | no | "true" |
+| `stream.allowReset` | read the stream from its first entry, with a warning, when it was deleted, evicted, recreated or rewound (see above). default is false | no | "true" |
 | `pubsub.allowMessageLoss` | must be `true` to run in `pubsub` mode, which loses messages (see above). default is false | in pubsub mode | "true" |
 
 ### Known Limitations

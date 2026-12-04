@@ -136,14 +136,20 @@ func TestFlush(t *testing.T) {
 	}
 }
 
-// expectPoll mocks one poll: MULTI, XINFO STREAM and XREAD (after 0-0) and
+// expectPoll mocks one poll: MULTI, XINFO STREAM, XREAD (after 0-0), XRANGE and
 // the EXEC reply, with xread as the XREAD reply and the key missing for
 // XINFO.
+const testReplID = "1111111111111111111111111111111111111111"
+
+var testReplication = []byte("# Replication\r\nrole:master\r\nmaster_replid:" + testReplID + "\r\nmaster_replid2:0000000000000000000000000000000000000000\r\n")
+
 func expectPoll(conn *redigomock.Conn, key string, xread interface{}) {
 	conn.Command("MULTI").Expect("OK")
 	conn.Command("XINFO", "STREAM", key).Expect("QUEUED")
 	conn.Command("XREAD", "COUNT", 10, "STREAMS", key, "0-0").Expect("QUEUED")
-	conn.Command("EXEC").Expect([]interface{}{redis.Error("ERR no such key"), xread})
+	conn.Command("XRANGE", key, "0-0", "0-0", "COUNT", 1).Expect("QUEUED")
+	conn.Command("INFO", "replication").Expect("QUEUED")
+	conn.Command("EXEC").Expect([]interface{}{redis.Error("ERR no such key"), xread, []interface{}{}, testReplication})
 }
 
 func TestStartIterator(t *testing.T) {
@@ -161,7 +167,7 @@ func TestStartIterator(t *testing.T) {
 		assert.Len(t, cache, 1)
 		createdAt, err := cache[0].Metadata.GetCreatedAt()
 		assert.NoError(t, err)
-		assert.Equal(t, opencdc.Position("1652107432000-0"), cache[0].Position)
+		assert.Equal(t, opencdc.Position("1652107432000-0@"+testReplID), cache[0].Position)
 		assert.Equal(t, opencdc.OperationCreate, cache[0].Operation)
 		assert.Equal(t, key, cache[0].Metadata["key"])
 		assert.Equal(t, time.UnixMilli(1652107432000), createdAt)

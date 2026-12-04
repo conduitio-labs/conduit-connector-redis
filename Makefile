@@ -7,10 +7,12 @@ build:
 # Address of the real Redis server the acceptance and integration tests use.
 # `make up` starts one (redis:7) with docker compose.
 REDIS_ADDR ?= localhost:6379
+# Container of that server, for the tests that restart it.
+REDIS_CONTAINER ?= $(shell docker compose -f test/docker-compose.yml ps -q redis 2>/dev/null)
 
 .PHONY: test
 test:
-	REDIS_ADDR=$(REDIS_ADDR) go test $(GOTEST_FLAGS) -race ./...
+	REDIS_ADDR=$(REDIS_ADDR) REDIS_CONTAINER=$(REDIS_CONTAINER) go test $(GOTEST_FLAGS) -race ./...
 
 .PHONY: up
 up:

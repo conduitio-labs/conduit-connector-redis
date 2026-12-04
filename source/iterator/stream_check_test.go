@@ -15,6 +15,7 @@
 package iterator
 
 import (
+	"strings"
 	"testing"
 
 	"github.com/conduitio-labs/conduit-connector-redis/codes"
@@ -44,7 +45,10 @@ func TestParseStreamID(t *testing.T) {
 // Redis before 7.0 reports neither entries-added nor max-deleted-entry-id.
 func TestCheckContinuity_NoCounters(t *testing.T) {
 	i := &StreamIterator{key: "k", lastID: "5-0"}
-	err := i.checkContinuity(streamInfo{exists: true, length: 3, hasFirst: true, firstID: id("1-0")})
+	err := i.checkContinuity(streamInfo{
+		exists: true, length: 3, hasFirst: true, firstID: id("1-0"),
+		lastGeneratedID: id("7-0"), hasPositionEntry: true,
+	})
 	assert.Equal(t, codes.StreamGapUnverifiable, codes.Of(err))
 
 	// nothing read yet: nothing to verify
@@ -53,7 +57,7 @@ func TestCheckContinuity_NoCounters(t *testing.T) {
 }
 
 func TestCheckContinuity(t *testing.T) {
-	base := streamInfo{exists: true, counters: true, hasFirst: true}
+	base := streamInfo{exists: true, counters: true, hasFirst: true, lastGeneratedID: id("10-0"), hasPositionEntry: true}
 	tests := []struct {
 		name       string
 		lastID     string
@@ -171,4 +175,125 @@ func TestTrack(t *testing.T) {
 	i = &StreamIterator{recordsPerCall: 10, added: 5, addedKnown: true}
 	i.track(streamInfo{exists: true}, recs("6-0"))
 	assert.False(t, i.addedKnown)
+}
+
+func TestCheckSameStream(t *testing.T) {
+	base := streamInfo{
+		exists: true, counters: true, hasFirst: true, firstID: id("1-0"), length: 10,
+		entriesAdded: 10, lastGeneratedID: id("10-0"), hasPositionEntry: true,
+	}
+	tests := []struct {
+		name       string
+		added      int64
+		addedKnown bool
+		info       func(streamInfo) streamInfo
+		want       string
+	}{{
+		name: "same stream",
+		info: func(s streamInfo) streamInfo { return s },
+	}, {
+		name: "key missing",
+		info: func(streamInfo) streamInfo { return streamInfo{} },
+		want: codes.StreamMissing,
+	}, {
+		name: "rewound: last generated ID before the position",
+		info: func(s streamInfo) streamInfo { s.lastGeneratedID, s.hasPositionEntry = id("3-0"), false; return s },
+		want: codes.StreamReset,
+	}, {
+		name: "entries-added went down", added: 10, addedKnown: true,
+		info: func(s streamInfo) streamInfo { s.entriesAdded, s.length = 4, 4; return s },
+		want: codes.StreamReset,
+	}, {
+		name: "position entry replaced",
+		info: func(s streamInfo) streamInfo { s.hasPositionEntry = false; return s },
+		want: codes.StreamReset,
+	}, {
+		name: "position entry deleted with XDEL",
+		info: func(s streamInfo) streamInfo { s.hasPositionEntry, s.maxDeletedID = false, id("5-0"); return s },
+	}, {
+		name: "position entry trimmed",
+		info: func(s streamInfo) streamInfo {
+			s.hasPositionEntry, s.firstID, s.length, s.entriesAdded = false, id("6-0"), 5, 10
+			return s
+		},
+	}, {
+		name: "recreated above the position, nothing ever removed",
+		info: func(s streamInfo) streamInfo {
+			s.hasPositionEntry, s.firstID, s.length, s.entriesAdded = false, id("20-0"), 6, 6
+			return s
+		},
+		want: codes.StreamReset,
+	}, {
+		name: "recreated above the position, more entries than the stream gained", added: 3, addedKnown: true,
+		info: func(s streamInfo) streamInfo {
+			s.hasPositionEntry, s.firstID, s.length, s.entriesAdded = false, id("20-0"), 6, 8
+			return s
+		},
+		want: codes.StreamReset,
+	}, {
+		name: "position trimmed with entries added after it", added: 3, addedKnown: true,
+		info: func(s streamInfo) streamInfo {
+			s.hasPositionEntry, s.firstID, s.length, s.entriesAdded = false, id("20-0"), 4, 8
+			return s
+		},
+	}}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			i := &StreamIterator{key: "k", lastID: "5-0", added: tt.added, addedKnown: tt.addedKnown}
+			err := i.checkSameStream(id("5-0"), tt.info(base))
+			if tt.want == "" {
+				assert.NoError(t, err)
+				return
+			}
+			assert.Equal(t, tt.want, codes.Of(err), "err: %v", err)
+		})
+	}
+}
+
+func TestCheckFailover(t *testing.T) {
+	r1, r2 := strings.Repeat("1", 40), strings.Repeat("2", 40)
+	tests := []struct {
+		name   string
+		lastID string
+		replID string
+		info   streamInfo
+		want   string
+		adopts string
+	}{
+		{name: "same history", lastID: "5-0", replID: r1, info: streamInfo{replID: r1, role: "master", replID2: zeroReplID}},
+		{name: "first poll adopts", lastID: "0-0", info: streamInfo{replID: r1, role: "master"}, adopts: r1},
+		{name: "legacy position adopts", lastID: "5-0", info: streamInfo{replID: r1, role: "master"}, adopts: r1},
+		{name: "promoted replica", lastID: "5-0", replID: r1, info: streamInfo{replID: r2, replID2: r1, role: "master"}, want: codes.StreamFailover},
+		{name: "demoted primary", lastID: "5-0", replID: r1, info: streamInfo{replID: r2, replID2: zeroReplID, role: "slave"}, want: codes.StreamFailover},
+		// Unlinked: a crash restart from an older RDB looks exactly like this,
+		// and so does a second failover (replid2 is the first promotion's).
+		{name: "standalone restart", lastID: "5-0", replID: r1, info: streamInfo{replID: r2, replID2: zeroReplID, role: "master"}, want: codes.StreamFailoverUnverifiable},
+		{name: "double failover", lastID: "5-0", replID: r1, info: streamInfo{replID: r2, replID2: strings.Repeat("3", 40), role: "master"}, want: codes.StreamFailoverUnverifiable},
+		{name: "replica of the same master", lastID: "5-0", replID: r1, info: streamInfo{replID: r1, role: "slave"}},
+		{name: "no replication ID", lastID: "5-0", replID: r1, info: streamInfo{}, want: codes.StreamFailoverUnverifiable},
+		{name: "no replication ID, nothing read", lastID: "0-0", info: streamInfo{}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			i := &StreamIterator{key: "k", lastID: tt.lastID, replID: tt.replID}
+			err := i.checkFailover(tt.info)
+			if tt.want != "" {
+				assert.Equal(t, tt.want, codes.Of(err), "err: %v", err)
+				return
+			}
+			assert.NoError(t, err)
+			if tt.adopts != "" {
+				assert.Equal(t, tt.adopts, i.replID)
+			}
+		})
+	}
+}
+
+func TestSplitPosition(t *testing.T) {
+	id, rid := splitPosition("5-0@abc")
+	assert.Equal(t, "5-0", id)
+	assert.Equal(t, "abc", rid)
+	id, rid = splitPosition("5-0")
+	assert.Equal(t, "5-0", id)
+	assert.Equal(t, "", rid)
 }
