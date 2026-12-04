@@ -51,6 +51,13 @@ type Config struct {
 	// stopping. Entries of the old stream the source had not read are lost.
 	// Mode stream only.
 	StreamAllowReset bool `json:"stream.allowReset" default:"false"`
+	// StreamAllowLossyValues produces a record, with a warning, for a stream
+	// entry whose fields cannot be held unchanged in the record's JSON
+	// payload (a field name repeated in the entry, or bytes that are not
+	// valid UTF-8), instead of stopping with REDIS_ENTRY_UNREPRESENTABLE. The
+	// last value of a repeated field wins and invalid bytes become U+FFFD.
+	// Mode stream only.
+	StreamAllowLossyValues bool `json:"stream.allowLossyValues" default:"false"`
 	// StreamAllowFailover makes the source continue, with a warning, when it
 	// cannot prove the server holds everything the position was read from: the
 	// server was promoted from a replica (REDIS_STREAM_FAILOVER), its replication
@@ -122,7 +129,12 @@ func (s *Source) Open(ctx context.Context, position opencdc.Position) error {
 		}
 	case config.ModeStream:
 		it, err = iterator.NewStreamIterator(ctx, redisClient, s.config.RedisKey, s.config.PollingPeriod, position,
-			iterator.StreamOptions{AllowGap: s.config.StreamAllowGap, AllowFailover: s.config.StreamAllowFailover, AllowReset: s.config.StreamAllowReset})
+			iterator.StreamOptions{
+				AllowGap:         s.config.StreamAllowGap,
+				AllowReset:       s.config.StreamAllowReset,
+				AllowFailover:    s.config.StreamAllowFailover,
+				AllowLossyValues: s.config.StreamAllowLossyValues,
+			})
 		if err != nil {
 			err = fmt.Errorf("couldn't create a stream iterator: %w", err)
 		}

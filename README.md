@@ -101,6 +101,17 @@ The resulting sdk.Record has the following format:
 }
 ```
 
+#### Entries the payload cannot hold
+
+The record's payload is a JSON object of the entry's fields and values. An
+entry that a JSON object cannot hold unchanged stops the source with
+`REDIS_ENTRY_UNREPRESENTABLE`: a field name that appears twice in the entry
+(`XADD` keeps both), or a field name or value that is not valid UTF-8 (binary
+data). Set `stream.allowLossyValues: true` to produce the record anyway, with a
+warning: the last value of a repeated field wins and invalid bytes become
+U+FFFD. Producers that store binary data should encode it (for example as
+base64).
+
 #### Entries removed before they were read
 
 The source never skips stream entries silently. Each poll reads the stream's
@@ -217,6 +228,7 @@ The config passed to `Configure` can contain the following fields.
 | `stream.allowGap` | continue, with a warning, past stream entries removed before they were read (see above). default is false | no | "true" |
 | `stream.allowFailover` | continue, with a warning, after a failover to a promoted replica, when the replication ID changed and cannot be linked to the position, or when the server reports no replication ID (see Failover). default is false | no | "true" |
 | `stream.allowReset` | read the stream from its first entry, with a warning, when it was deleted, evicted, recreated or rewound (see above). default is false | no | "true" |
+| `stream.allowLossyValues` | produce a record, with a warning, for an entry with a repeated field name or non-UTF-8 bytes (see above). default is false | no | "true" |
 | `pubsub.allowMessageLoss` | must be `true` to run in `pubsub` mode, which loses messages (see above). default is false | in pubsub mode | "true" |
 
 ### Known Limitations

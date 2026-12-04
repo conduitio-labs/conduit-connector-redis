@@ -93,6 +93,17 @@ specification:
         type: bool
         default: "false"
         validations: []
+      - name: stream.allowLossyValues
+        description: |-
+          StreamAllowLossyValues produces a record, with a warning, for a stream
+          entry whose fields cannot be held unchanged in the record's JSON
+          payload (a field name repeated in the entry, or bytes that are not
+          valid UTF-8), instead of stopping with REDIS_ENTRY_UNREPRESENTABLE. The
+          last value of a repeated field wins and invalid bytes become U+FFFD.
+          Mode stream only.
+        type: bool
+        default: "false"
+        validations: []
       - name: stream.allowReset
         description: |-
           StreamAllowReset reads the stream from its first entry, with a
